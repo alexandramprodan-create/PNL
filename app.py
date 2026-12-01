@@ -1,4 +1,6 @@
 import datetime
+import hmac
+import html
 import io
 import json
 import re
@@ -65,6 +67,49 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+def _secret(name: str):
+    """Citește o parolă din Streamlit Secrets (nu din cod). Returnează None dacă nu există."""
+    try:
+        v = st.secrets.get(name)
+        return str(v) if v else None
+    except Exception:
+        return None
+
+
+def _is_local() -> bool:
+    """True doar când aplicația rulează pe propriul calculator (localhost)."""
+    try:
+        host = (st.context.headers.get("Host") or "").lower()
+    except Exception:
+        return False
+    return host.startswith(("localhost", "127.0.0.1", "[::1]"))
+
+
+def require_login() -> None:
+    app_pw = _secret("APP_PASSWORD")
+    if app_pw is None:
+        if _is_local():
+            return
+        st.error(
+            "Aplicația nu are parolă de acces setată. Adaugă APP_PASSWORD în Settings → Secrets "
+            "(Streamlit Cloud) ca să poată fi deschisă."
+        )
+        st.stop()
+    if st.session_state.get("auth_ok"):
+        return
+    st.markdown("### 🔒 Acces protejat")
+    pw = st.text_input("Parola de acces", type="password")
+    if pw:
+        if hmac.compare_digest(pw.encode(), app_pw.encode()):
+            st.session_state.auth_ok = True
+            st.rerun()
+        else:
+            st.error("Parolă greșită.")
+    st.stop()
+
+
+require_login()
 
 BASE_DIR = Path(__file__).parent
 SAVE_DIR = BASE_DIR / "date_salvate"
@@ -137,6 +182,13 @@ def fetch_online_eur_ron(fallback_rate: float = CURS_DEFAULT) -> tuple[float, st
 
 DATE_INFO = get_current_date_info()
 
+# În primele 10 zile ale lunii, implicit se analizează luna precedentă (închiderea lunii).
+_t = DATE_INFO["today"]
+if _t.day <= 10:
+    _DEF_Y, _DEF_M = (_t.year - 1, 12) if _t.month == 1 else (_t.year, _t.month - 1)
+else:
+    _DEF_Y, _DEF_M = _t.year, _t.month
+
 SECTIONS = [
     "Panou Global",
     "Vânzări & Încasări",
@@ -163,7 +215,7 @@ CATEGORII_CHELTUIELI = [
 ]
 
 DEFAULT_RULES = {
-    "Transfer intern": "transfer intre conturi, transfer propriu, intre conturile proprii, alimentare cont, virament intern, transfer intern",
+    "Transfer intern": "transfer intre conturi, transfer propriu, intre conturile proprii, alimentare cont, virament intern, transfer intern, depunere numerar, depunere cash, versare numerar, retragere numerar, ridicare numerar",
     "Bolt": "bolt, bolt operations, bolt food",
     "Wolt": "wolt, wolt romania",
     "Glovo": "glovo, glovoapp, glovo ro, glovo romania",
@@ -171,6 +223,8 @@ DEFAULT_RULES = {
     "Card": "pos, incasari card, decontare card, decontare pos, comerciant, netopia, mobilpay, euplatesc, sumup, viva, worldline, elavon, stripe, card",
     "Diferente monetar": "diferenta monetar, eroare monetar, rectificare monetar, diferenta casa, plus casa, minus casa",
 }
+
+NEW_INTERN_KWS = ["depunere numerar", "depunere cash", "versare numerar", "retragere numerar", "ridicare numerar"]
 
 DEFAULT_EXP_RULES = {
     "Materii prime / Furnizori": "marfa, materie prima, materii prime, alimente, bautura, bauturi, carne, peste, legume, fructe, lactate, branza, faina, ulei, vin, bere, cafea, car com, artigiano",
@@ -210,7 +264,9 @@ DEFAULT_STATE = {
     "sold_start_casa": 0.0,
     "foloseste_cheltuieli_extras_in_pnl": True,
     "foloseste_cheltuieli_registru_in_pnl": True,
-    "reg_kw_monetar": "monetar, incasari monetar, predare monetar, casa, dp i",
+    "reg_kw_nonvanzare": "retragere, ridicare numerar, alimentare casa, aport, imprumut, restituire imprumut, transfer",
+    "tips_exclus_din_profit": False,
+    "include_alte_in_incasat": False,
     "reg_kw_diferente_monetar": "diferenta, diferente, eroare monetar, rectificare, plus monetar, minus monetar, lipsa, surplus",
     "reg_kw_tips_dp": "bacsis, tips, dispozitie de plata, dispozitie plata, dp bacsis, dp tips, predare bacsis",
     "reg_ignore_date_filter": False,
@@ -311,6 +367,11 @@ def load_saved_state() -> dict:
             merged.update(data)
             merged["bank_rules"] = {**DEFAULT_RULES, **(merged.get("bank_rules") or {})}
             merged["exp_rules"] = {**DEFAULT_EXP_RULES, **(merged.get("exp_rules") or {})}
+            interni = merged["bank_rules"].get("Transfer intern", "")
+            for kw_new in NEW_INTERN_KWS:
+                if norm(kw_new) not in norm(interni):
+                    interni = f"{interni}, {kw_new}"
+            merged["bank_rules"]["Transfer intern"] = interni
             return merged
         except Exception:
             pass
@@ -582,7 +643,7 @@ def parse_sales_report_bytes(raw_bytes: bytes, file_name: str) -> dict:
                         dept_map[current_dept]["Alte_TVA"] += vat_amt
                 continue
 
-            if n0 in ("sales by departments", "nuova plate parklake", "department", "papaya food s.r.l.", "end of report", "webreports") or n0.startswith("z:") or "30.nov.2026" in n0 or "the report presents" in n0 or "powered by" in n0:
+            if n0 in ("sales by departments", "nuova plate parklake", "department", "papaya food s.r.l.", "end of report", "webreports") or n0.startswith("z:") or re.search(r"\d{1,2}\.[a-z]{3}\.\d{4}", n0) or "the report presents" in n0 or "powered by" in n0:
                 continue
             if re.fullmatch(r"\d+(\.\d+)?", n0) and float(n0) > 40000:
                 continue
@@ -883,17 +944,17 @@ RO_MONTHS = {
 }
 
 
-def parse_sheet_date_label(sheet_name: str, date_label) -> pd.Timestamp:
+def parse_sheet_date_label(sheet_name: str, date_label, default_year: int) -> pd.Timestamp:
     m_sheet = re.fullmatch(r"(\d{1,2})\.(\d{1,2})", str(sheet_name or "").strip())
     if m_sheet:
         d, m = int(m_sheet.group(1)), int(m_sheet.group(2))
-        return pd.Timestamp(year=DATE_INFO["year"], month=m, day=d)
+        return pd.Timestamp(year=default_year, month=m, day=d)
     txt = norm(date_label or "")
     m_ro = re.search(r"(\d{1,2})\s+(ianuarie|februarie|martie|aprilie|mai|iunie|iulie|august|septembrie|octombrie|noiembrie|decembrie)(?:\s+(\d{4}))?", txt)
     if m_ro:
         d = int(m_ro.group(1))
         m = RO_MONTHS[m_ro.group(2)]
-        y = int(m_ro.group(3)) if m_ro.group(3) else DATE_INFO["year"]
+        y = int(m_ro.group(3)) if m_ro.group(3) else default_year
         return pd.Timestamp(year=y, month=m, day=d)
     return pd.NaT
 
@@ -905,6 +966,7 @@ def load_cash_register_bytes(
     start_iso: str,
     end_iso: str,
     ignore_filter: bool,
+    default_year: int,
 ) -> tuple[pd.DataFrame, float, float]:
     if not raw_bytes:
         return pd.DataFrame(), 0.0, 0.0
@@ -937,7 +999,7 @@ def load_cash_register_bytes(
                 continue
 
             date_label = raw_ws.iloc[2, 0] if raw_ws.shape[0] > 2 else None
-            dt_val = parse_sheet_date_label(s, date_label)
+            dt_val = parse_sheet_date_label(s, date_label, default_year)
 
             if not ignore_filter and pd.notna(dt_val) and ts_start is not None and ts_end is not None:
                 if not (ts_start <= dt_val <= ts_end):
@@ -991,17 +1053,19 @@ def load_cash_register_bytes(
 @st.cache_data(show_spinner=False)
 def analyze_cash_register(
     df_reg: pd.DataFrame,
-    monetar_kws_txt: str,
+    nonv_kws_txt: str,
     dif_mon_kws_txt: str,
     tips_dp_kws_txt: str,
     manual_exp_cat_map: dict,
     exp_rules: dict,
+    exclude_tips_dp: bool = False,
 ) -> dict:
     res = {
         "randuri": 0,
         "incasari_reg": 0.0,
         "plati_reg": 0.0,
         "monetar_reg": 0.0,
+        "nonvanzare_reg": 0.0,
         "diferente_monetar_reg": 0.0,
         "tips_platit_reg": 0.0,
         "avans_lichidare_reg": 0.0,
@@ -1015,7 +1079,7 @@ def analyze_cash_register(
         return res
 
     work = df_reg.copy()
-    mon_kws = kw_list(monetar_kws_txt)
+    nonv_kws = kw_list(nonv_kws_txt)
     dif_kws = kw_list(dif_mon_kws_txt)
     tips_kws = kw_list(tips_dp_kws_txt)
     g_rules_kw = {k: kw_list(v) for k, v in exp_rules.items()}
@@ -1045,6 +1109,7 @@ def analyze_cash_register(
     work["_Plata_reg"] = pla_clean
 
     monetar_total = 0.0
+    nonv_total = 0.0
     dif_mon_total = 0.0
     tips_dp_total = 0.0
     avans_lich_total = 0.0
@@ -1064,7 +1129,8 @@ def analyze_cash_register(
         cheie_reg_list.append(key_r)
 
         is_dif_mon = has_kw(t, dif_kws)
-        is_mon = (i_v > 0) and (has_kw(t, mon_kws) or i_v > 0)
+        is_nonv = (i_v > 0) and (not is_dif_mon) and has_kw(t, nonv_kws)
+        is_mon = (i_v > 0) and not is_nonv
         is_tip_dp = (p_v > 0) and has_kw(t, tips_kws)
         is_tips_dp_list.append(is_tip_dp)
 
@@ -1074,6 +1140,9 @@ def analyze_cash_register(
         if i_v > 0 and is_dif_mon:
             dif_mon_total += i_v
             tip_rand.append("Diferență / Eroare Monetar (+)")
+        elif i_v > 0 and is_nonv:
+            nonv_total += i_v
+            tip_rand.append("Încasare non-vânzare (exclusă)")
         elif i_v > 0 and is_mon:
             monetar_total += i_v
             tip_rand.append("Monetar / Încasare (+)")
@@ -1094,6 +1163,8 @@ def analyze_cash_register(
             chosen_c = manual_exp_cat_map.get(key_r)
             if chosen_c not in CATEGORII_CHELTUIELI:
                 chosen_c = classify_expense_text(txt_raw, g_rules_kw)
+            if is_tip_dp and exclude_tips_dp:
+                chosen_c = "Bacșiș (DP) — exclus din cheltuieli"
             cat_chelt_list.append(chosen_c)
 
             if any(k in t for k in ("avans", "lichidare")):
@@ -1122,6 +1193,7 @@ def analyze_cash_register(
     res["incasari_reg"] = float(work["_Incasare_reg"].sum())
     res["plati_reg"] = float(work["_Plata_reg"].sum())
     res["monetar_reg"] = float(monetar_total)
+    res["nonvanzare_reg"] = float(nonv_total)
     res["diferente_monetar_reg"] = float(dif_mon_total)
     res["tips_platit_reg"] = float(tips_dp_total)
     res["avans_lichidare_reg"] = float(avans_lich_total)
@@ -1260,6 +1332,10 @@ def parse_tips_report_bytes(raw_bytes: bytes, file_name: str, selected_sheet: st
     return agg.sort_values("Bacsis_Marcat", ascending=False).reset_index(drop=True)
 
 
+def has_word(tok: str, text: str) -> bool:
+    return re.search(r"(?<![a-z0-9])" + re.escape(tok) + r"(?![a-z0-9])", text) is not None
+
+
 def match_tips_paid_per_waiter(df_tips: pd.DataFrame, df_tips_dp: pd.DataFrame) -> pd.DataFrame:
     if df_tips.empty:
         return pd.DataFrame(
@@ -1282,14 +1358,18 @@ def match_tips_paid_per_waiter(df_tips: pd.DataFrame, df_tips_dp: pd.DataFrame) 
             det = norm(r.get("_Detalii_reg", ""))
             amt = float(r.get("_Plata_reg", 0.0))
             matched_w = None
+            partial = []
             for w in out["Ospatar"]:
                 w_tokens = [tok for tok in norm(w).split() if len(tok) >= 3]
-                if w_tokens and all(tok in det for tok in w_tokens):
+                if not w_tokens:
+                    continue
+                if all(has_word(tok, det) for tok in w_tokens):
                     matched_w = w
                     break
-                if any(tok in det for tok in w_tokens):
-                    matched_w = w
-                    break
+                if any(has_word(tok, det) for tok in w_tokens):
+                    partial.append(w)
+            if matched_w is None and len(partial) == 1:
+                matched_w = partial[0]
             if matched_w is not None:
                 paid_map[matched_w] = paid_map.get(matched_w, 0.0) + amt
             else:
@@ -1414,6 +1494,17 @@ def read_and_prepare_bank_bytes(
                 out = out[(out["Data"].dt.year == year) & (out["Data"].dt.month == month)]
     out = out[(out["Credit"] > 0) | (out["Debit"] > 0)]
     return out.reset_index(drop=True), ""
+
+
+def dedupe_bank_rows(bank: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Elimină tranzacțiile apărute în mai multe extrase suprapuse; păstrează repetările reale din același fișier."""
+    if bank.empty:
+        return bank, 0
+    key = ["Data", "Detalii", "Credit", "Debit"]
+    tmp = bank.copy()
+    tmp["_n"] = tmp.groupby(key + ["Sursa"], dropna=False).cumcount()
+    out = tmp.drop_duplicates(subset=key + ["_n"]).drop(columns="_n").reset_index(drop=True)
+    return out, len(bank) - len(out)
 
 
 @st.cache_data(show_spinner=False)
@@ -1591,9 +1682,33 @@ def go_to_section(sec_name: str) -> None:
 
 
 with st.sidebar:
-    if st.button("🧹 Golește tot (Reset complet)", width="stretch"):
-        reset_all_to_empty()
-        st.rerun()
+    admin_pw = _secret("ADMIN_PASSWORD")
+    if "admin_ok" not in st.session_state:
+        st.session_state.admin_ok = admin_pw is None and _is_local()
+    admin_ok = st.session_state.admin_ok
+
+    with st.expander("🔒 Administrator (ștergere date)"):
+        if admin_ok:
+            st.success("Mod administrator activ.")
+            reset_key = f"reset_confirm_{st.session_state.get('reset_n', 0)}"
+            reset_confirm = st.checkbox("Confirm că vreau să șterg TOATE datele salvate", key=reset_key)
+            if st.button("🧹 Golește tot (Reset complet)", width="stretch", disabled=not reset_confirm):
+                reset_all_to_empty()
+                st.session_state.reset_n = st.session_state.get("reset_n", 0) + 1
+                st.rerun()
+            if admin_pw is not None and st.button("Ieși din modul administrator", width="stretch"):
+                st.session_state.admin_ok = False
+                st.rerun()
+        elif admin_pw is None:
+            st.caption("ADMIN_PASSWORD nu este setată în Secrets — ștergerea datelor este dezactivată.")
+        else:
+            adm_try = st.text_input("Parola de administrator", type="password", key="adm_pw_input")
+            if st.button("Autentificare administrator", width="stretch"):
+                if hmac.compare_digest(adm_try.encode(), admin_pw.encode()):
+                    st.session_state.admin_ok = True
+                    st.rerun()
+                else:
+                    st.error("Parolă greșită.")
 
     st.header("Navigare")
     sec_choice = st.radio(
@@ -1610,7 +1725,22 @@ with st.sidebar:
     companie_cui = st.text_input("CUI", value=str(st_data.get("companie_cui", "")))
     companie_locatie = st.text_input("Locație / Punct de lucru", value=str(st_data.get("companie_locatie", "Nuova Plate — ParkLake (Unit F139)")))
     companie_detalii = st.text_input("Alte detalii importante (IBAN / Contract / Note)", value=str(st_data.get("companie_detalii", "")))
-    luna_curenta = st.text_input("Luna analizată", value=str(st_data.get("luna_curenta", DATE_INFO["month_label"])))
+    _years = list(range(DATE_INFO["year"] - 2, DATE_INFO["year"] + 1))
+    an_analiza = st.selectbox(
+        "Anul analizat", _years, index=_years.index(_DEF_Y) if _DEF_Y in _years else len(_years) - 1, key="an_analiza"
+    )
+    luna_analiza = st.selectbox(
+        "Luna analizată",
+        list(range(1, 13)),
+        index=_DEF_M - 1,
+        format_func=lambda m: f"{m:02d} — {RO_MONTHS_TITLE[m]}",
+        key="luna_analiza",
+    )
+    luna_curenta = f"{an_analiza}-{luna_analiza:02d} ({RO_MONTHS_TITLE[luna_analiza]})"
+    luna_first_day = datetime.date(an_analiza, luna_analiza, 1)
+    _next_month = datetime.date(an_analiza + (luna_analiza == 12), luna_analiza % 12 + 1, 1)
+    luna_last_day = _next_month - datetime.timedelta(days=1)
+    reg_default_end = luna_last_day if luna_last_day < DATE_INFO["today"] else DATE_INFO["today"]
 
     st.divider()
     st.header("1. Rapoarte Vânzări ExpressSoft")
@@ -1632,7 +1762,7 @@ with st.sidebar:
         else:
             st.info("Selectează fișierele de vânzări.")
 
-    if sc2.button("Resetează vânzări", width="stretch"):
+    if sc2.button("Resetează vânzări", width="stretch", disabled=not admin_ok):
         st.session_state.sales_bundle = empty_sales_bundle()
         if SALES_SAVED_JSON.exists():
             SALES_SAVED_JSON.unlink()
@@ -1681,7 +1811,7 @@ with st.sidebar:
         else:
             st.info("Selectează fișiere XML.")
 
-    if col_b2.button("Șterge XML-urile", width="stretch"):
+    if col_b2.button("Șterge XML-urile", width="stretch", disabled=not admin_ok):
         st.session_state.df_xml_persisted = pd.DataFrame()
         if XML_SAVED_CSV.exists():
             XML_SAVED_CSV.unlink()
@@ -1689,8 +1819,8 @@ with st.sidebar:
 
     st.header("3. Registru de Casă")
     reg_file = st.file_uploader("Registru de casă (Excel / CSV)", type=["xlsx", "xls", "csv"])
-    reg_start_date = st.date_input("Registru — de la data", value=DATE_INFO["first_day"])
-    reg_end_date = st.date_input("Registru — până la data", value=DATE_INFO["today"])
+    reg_start_date = st.date_input("Registru — de la data", value=luna_first_day, key=f"reg_from_{an_analiza}_{luna_analiza}")
+    reg_end_date = st.date_input("Registru — până la data", value=reg_default_end, key=f"reg_to_{an_analiza}_{luna_analiza}")
     reg_ignore_filter = st.checkbox(
         "Afișează toate foile/rândurile din registru (fără filtru dată)",
         value=bool(st_data.get("reg_ignore_date_filter", False)),
@@ -1699,9 +1829,10 @@ with st.sidebar:
         "Include cheltuielile din Registru în calcul",
         value=bool(st_data.get("foloseste_cheltuieli_registru_in_pnl", True)),
     )
-    reg_kw_monetar = st.text_input(
-        "Cuvinte-cheie monetar / DI în registru",
-        value=str(st_data.get("reg_kw_monetar", DEFAULT_STATE["reg_kw_monetar"])),
+    reg_kw_nonvanzare = st.text_input(
+        "Încasări din registru care NU sunt vânzare (retrageri, aport, împrumut)",
+        value=str(st_data.get("reg_kw_nonvanzare", DEFAULT_STATE["reg_kw_nonvanzare"])),
+        help="Rândurile cu aceste cuvinte nu intră în „monetar” și nu se compară cu vânzarea.",
     )
     reg_kw_diferente_monetar = st.text_input(
         "Cuvinte-cheie diferențe monetar",
@@ -1723,19 +1854,28 @@ with st.sidebar:
         accept_multiple_files=True,
         key="bank_uploader",
     )
-    only_current_month = st.checkbox(f"Filtrează tranzacțiile din {DATE_INFO['month_label']}", value=False)
+    only_current_month = st.checkbox(f"Filtrează tranzacțiile din {luna_curenta}", value=True)
     foloseste_cheltuieli_extras_in_pnl = st.checkbox(
         "Include cheltuielile din Extras în calcul",
         value=bool(st_data.get("foloseste_cheltuieli_extras_in_pnl", True)),
     )
     own_ibans_txt = st.text_area("IBAN-uri conturi proprii (unul pe linie)", "")
+    include_alte_in_incasat = st.checkbox(
+        "Include „Alte încasări” bancare în încasat din vânzări",
+        value=bool(st_data.get("include_alte_in_incasat", False)),
+        help="Debifat: apar separat, ca intrări care nu sunt vânzare. Returo nu se include niciodată.",
+    )
+    tips_exclus_din_profit = st.checkbox(
+        "Bacșișul (DP + impozit 10%) NU este în vânzări → exclude-l din cheltuieli/taxe",
+        value=bool(st_data.get("tips_exclus_din_profit", False)),
+    )
 
     st.divider()
     st.header("6. Ajustări, Salarii & Taxe")
     vanzare_totala_baza = st.number_input("Vânzare manuală / rezervă (lei)", min_value=0.0, value=float(st_data["vanzare_totala_baza"]), step=100.0)
     procent_lei = st.number_input("Ajustare procent vânzare (lei)", min_value=0.0, value=float(st_data["procent_lei"]), step=10.0)
     protocol_lei = st.number_input("Protocol (lei)", min_value=0.0, value=float(st_data["protocol_lei"]), step=10.0)
-    aport_asociat_lei = st.number_input("Aport asociat (lei)", min_value=0.0, value=float(st_data["aport_asociat_lei"]), step=100.0)
+    aport_asociat_lei = st.number_input("Aport asociat (lei) — NU intră în vânzare/profit", min_value=0.0, value=float(st_data["aport_asociat_lei"]), step=100.0)
 
     salarii_extra_lei = st.number_input("Salarii / Avans / Lichidare suplimentar (lei)", min_value=0.0, value=float(st_data.get("salarii_extra_lei", 0.0)), step=100.0)
     suplimente_ture_lei = st.number_input("Suplimente ture (lei)", min_value=0.0, value=float(st_data.get("suplimente_ture_lei", 0.0)), step=50.0)
@@ -1805,7 +1945,9 @@ with st.sidebar:
             "curs_sursa": curs_sursa_val,
             "foloseste_cheltuieli_extras_in_pnl": foloseste_cheltuieli_extras_in_pnl,
             "foloseste_cheltuieli_registru_in_pnl": foloseste_cheltuieli_registru_in_pnl,
-            "reg_kw_monetar": reg_kw_monetar,
+            "reg_kw_nonvanzare": reg_kw_nonvanzare,
+            "tips_exclus_din_profit": tips_exclus_din_profit,
+            "include_alte_in_incasat": include_alte_in_incasat,
             "reg_kw_diferente_monetar": reg_kw_diferente_monetar,
             "reg_kw_tips_dp": reg_kw_tips_dp,
             "reg_ignore_date_filter": reg_ignore_filter,
@@ -1839,6 +1981,7 @@ if reg_file is not None:
         reg_start_date.isoformat(),
         reg_end_date.isoformat(),
         reg_ignore_filter,
+        an_analiza,
     )
 else:
     reg_loaded_df, reg_sold_start, reg_sold_end = pd.DataFrame(), 0.0, 0.0
@@ -1853,10 +1996,11 @@ else:
     df_reg = pd.DataFrame()
 
 bank_parts, bank_errors = [], []
+bank_dupes_removed = 0
 for bf in bank_files or []:
     try:
         part, err = read_and_prepare_bank_bytes(
-            bf.getvalue(), bf.name, only_current_month, DATE_INFO["year"], DATE_INFO["month"]
+            bf.getvalue(), bf.name, only_current_month, an_analiza, luna_analiza
         )
     except Exception as ex:
         part, err = pd.DataFrame(), f"{bf.name}: {ex}"
@@ -1866,7 +2010,8 @@ for bf in bank_files or []:
         bank_parts.append(part)
 
 if bank_parts:
-    df_bank = classify_bank(pd.concat(bank_parts, ignore_index=True), rules, tuple(own_ibans_txt.splitlines()))
+    df_bank_all, bank_dupes_removed = dedupe_bank_rows(pd.concat(bank_parts, ignore_index=True))
+    df_bank = classify_bank(df_bank_all, rules, tuple(own_ibans_txt.splitlines()))
     if bifa_salvare:
         df_bank.to_csv(BANK_SAVED_CSV, index=False)
 elif bifa_salvare and BANK_SAVED_CSV.exists() and not bank_files:
@@ -1879,11 +2024,12 @@ else:
 df_bank_exp = classify_bank_expenses(df_bank, exp_rules, st.session_state.bank_exp_manual_map)
 rs = analyze_cash_register(
     df_reg,
-    reg_kw_monetar,
+    reg_kw_nonvanzare,
     reg_kw_diferente_monetar,
     reg_kw_tips_dp,
     st.session_state.reg_exp_cat_manual_map,
     exp_rules,
+    tips_exclus_din_profit,
 )
 
 df_tips_new = parse_tips_report_bytes(tips_file.getvalue(), tips_file.name, tips_sheet) if tips_file is not None else pd.DataFrame()
@@ -1941,7 +2087,7 @@ if buget_local_manual_lei > 0:
     tax_rows_detail.append({"Sursa": "Input", "Detalii": "Buget local / Taxe locale", "Tip_Buget_Taxa": "Buget local", "Suma_lei": float(buget_local_manual_lei)})
 if tva_manual_lei > 0:
     tax_rows_detail.append({"Sursa": "Input", "Detalii": "TVA", "Tip_Buget_Taxa": "TVA", "Suma_lei": float(tva_manual_lei)})
-if tot_tips_impozit_10 > 0:
+if tot_tips_impozit_10 > 0 and not tips_exclus_din_profit:
     tax_rows_detail.append({"Sursa": "Raport Tips (10%)", "Detalii": "Impozit bacșiș 10% virat la stat", "Tip_Buget_Taxa": "Impozit tips (10%)", "Suma_lei": float(tot_tips_impozit_10)})
 if cam_manual_lei > 0:
     tax_rows_detail.append({"Sursa": "Input", "Detalii": "CAM", "Tip_Buget_Taxa": "CAM", "Suma_lei": float(cam_manual_lei)})
@@ -1996,7 +2142,7 @@ total_chelt_operationale = float(df_chelt_cat["Total (lei)"].sum()) if not df_ch
 raport_vanzari_total = float(sb.get("grand_total", 0.0))
 vanzare_baza_activa = raport_vanzari_total if (foloseste_vanzare_rapoarte and raport_vanzari_total > 0) else vanzare_totala_baza
 sursa_vanzare_txt = "Rapoarte ExpressSoft" if (foloseste_vanzare_rapoarte and raport_vanzari_total > 0) else "Input manual"
-vanzare_finala = vanzare_baza_activa + procent_lei + protocol_lei + aport_asociat_lei
+vanzare_finala = vanzare_baza_activa + procent_lei + protocol_lei
 
 bs = summarize_bank(df_bank)
 inc_pos_bank = float(bs.get("Card", 0.0))
@@ -2010,17 +2156,20 @@ inc_monetar_reg = float(rs.get("monetar_reg", 0.0))
 inc_dif_mon_reg = float(rs.get("diferente_monetar_reg", 0.0))
 inc_dif_mon_total = inc_dif_mon_bank + inc_dif_mon_reg
 
+inc_nonvanzare_reg = float(rs.get("nonvanzare_reg", 0.0))
 total_incasat_efectiv = (
     inc_pos_bank
     + inc_bolt_bank
     + inc_glovo_bank
     + inc_wolt_bank
-    + inc_returo_bank
-    + inc_alte_bank
     + inc_monetar_reg
     + inc_dif_mon_total
+    + (inc_alte_bank if include_alte_in_incasat else 0.0)
 )
+intrari_non_vanzare = inc_returo_bank + (0.0 if include_alte_in_incasat else inc_alte_bank) + inc_nonvanzare_reg
 diferenta_incasat_vs_exp = total_incasat_efectiv - vanzare_finala
+tva_colectat = float(sb.get("vat_total", 0.0)) if (foloseste_vanzare_rapoarte and raport_vanzari_total > 0) else 0.0
+xml_total_fara_tva = float(df_xml["Valoare"].sum()) if (not df_xml.empty and "Valoare" in df_xml.columns) else 0.0
 
 profit_calculat = vanzare_finala - total_chelt_operationale - total_cost_salarii - total_taxe_bugete
 
@@ -2042,18 +2191,23 @@ rap_bolt = match_sales_label(df_rev_sales, "Centru_Venit", ["bolt"]) + match_sal
 rap_glovo = match_sales_label(df_rev_sales, "Centru_Venit", ["glovo"]) + match_sales_label(df_pay_sales, "Forma_Plata", ["glovo"])
 rap_wolt = match_sales_label(df_rev_sales, "Centru_Venit", ["wolt"]) + match_sales_label(df_pay_sales, "Forma_Plata", ["wolt"])
 
+_comp_rows = [
+    ["POS / Card", inc_pos_bank, rap_pos, inc_pos_bank - rap_pos, pct_of_sales(inc_pos_bank, vanzare_finala)],
+    ["Monetar / Numerar (Registru)", inc_monetar_reg, rap_numerar, inc_monetar_reg - rap_numerar, pct_of_sales(inc_monetar_reg, vanzare_finala)],
+    ["Bolt", inc_bolt_bank, rap_bolt, inc_bolt_bank - rap_bolt, pct_of_sales(inc_bolt_bank, vanzare_finala)],
+    ["Glovo", inc_glovo_bank, rap_glovo, inc_glovo_bank - rap_glovo, pct_of_sales(inc_glovo_bank, vanzare_finala)],
+    ["Wolt", inc_wolt_bank, rap_wolt, inc_wolt_bank - rap_wolt, pct_of_sales(inc_wolt_bank, vanzare_finala)],
+    ["Diferențe / Greșeli monetar", inc_dif_mon_total, 0.0, inc_dif_mon_total, pct_of_sales(inc_dif_mon_total, vanzare_finala)],
+]
+if include_alte_in_incasat:
+    _comp_rows.append(["Alte încasări bancare", inc_alte_bank, 0.0, inc_alte_bank, pct_of_sales(inc_alte_bank, vanzare_finala)])
+_comp_rows.append(["TOTAL ÎNCASAT DIN VÂNZĂRI", total_incasat_efectiv, vanzare_finala, diferenta_incasat_vs_exp, pct_of_sales(total_incasat_efectiv, vanzare_finala)])
+_comp_rows.append(["(informativ) Returo / SGR — nu e vânzare", inc_returo_bank, 0.0, 0.0, pct_of_sales(inc_returo_bank, vanzare_finala)])
+if not include_alte_in_incasat:
+    _comp_rows.append(["(informativ) Alte încasări bancare — nu sunt incluse în total", inc_alte_bank, 0.0, 0.0, pct_of_sales(inc_alte_bank, vanzare_finala)])
+_comp_rows.append(["(informativ) Încasări registru non-vânzare (retrageri/aport)", inc_nonvanzare_reg, 0.0, 0.0, pct_of_sales(inc_nonvanzare_reg, vanzare_finala)])
 df_comp_inc = pd.DataFrame(
-    [
-        ["POS / Card", inc_pos_bank, rap_pos, inc_pos_bank - rap_pos, pct_of_sales(inc_pos_bank, vanzare_finala)],
-        ["Monetar / Numerar (Registru)", inc_monetar_reg, rap_numerar, inc_monetar_reg - rap_numerar, pct_of_sales(inc_monetar_reg, vanzare_finala)],
-        ["Bolt", inc_bolt_bank, rap_bolt, inc_bolt_bank - rap_bolt, pct_of_sales(inc_bolt_bank, vanzare_finala)],
-        ["Glovo", inc_glovo_bank, rap_glovo, inc_glovo_bank - rap_glovo, pct_of_sales(inc_glovo_bank, vanzare_finala)],
-        ["Wolt", inc_wolt_bank, rap_wolt, inc_wolt_bank - rap_wolt, pct_of_sales(inc_wolt_bank, vanzare_finala)],
-        ["Returo / SGR", inc_returo_bank, 0.0, inc_returo_bank, pct_of_sales(inc_returo_bank, vanzare_finala)],
-        ["Alte încasări bancare", inc_alte_bank, 0.0, inc_alte_bank, pct_of_sales(inc_alte_bank, vanzare_finala)],
-        ["Diferențe / Greșeli monetar", inc_dif_mon_total, 0.0, inc_dif_mon_total, pct_of_sales(inc_dif_mon_total, vanzare_finala)],
-        ["TOTAL GENERAL", total_incasat_efectiv, vanzare_finala, diferenta_incasat_vs_exp, pct_of_sales(total_incasat_efectiv, vanzare_finala)],
-    ],
+    _comp_rows,
     columns=["Canal / Formă Încasare", "Încasat Efectiv (lei)", "ExpressSoft (lei)", "Diferență (lei)", "% din Vânzare"],
 )
 
@@ -2097,27 +2251,35 @@ summary_rows = [
     ["Data curentă", DATE_INFO["ro_short"], 0.0],
     ["Luna", luna_curenta, 0.0],
     ["VÂNZĂRI EXPRESSOFT (BAZĂ CALCUL)", vanzare_finala, pct_of_sales(vanzare_finala, vanzare_finala)],
-    ["TOTAL ÎNCASAT EFECTIV (MONETAR + EXTRAS)", total_incasat_efectiv, pct_of_sales(total_incasat_efectiv, vanzare_finala)],
+    ["TOTAL ÎNCASAT DIN VÂNZĂRI (MONETAR + EXTRAS)", total_incasat_efectiv, pct_of_sales(total_incasat_efectiv, vanzare_finala)],
     ["DIFERENȚĂ ÎNCASAT EFECTIV VS EXPRESSOFT", diferenta_incasat_vs_exp, pct_of_sales(diferenta_incasat_vs_exp, vanzare_finala)],
     ["TOTAL CHELTUIELI (REGISTRU + EXTRAS)", total_chelt_operationale, pct_of_sales(total_chelt_operationale, vanzare_finala)],
     ["TOTAL SALARII (AVANS + LICHIDARE)", total_cost_salarii, pct_of_sales(total_cost_salarii, vanzare_finala)],
     ["TOTAL TAXE & BUGETE (INCL. BUGET LOCAL)", total_taxe_bugete, pct_of_sales(total_taxe_bugete, vanzare_finala)],
     ["PROFIT CALCULAT", profit_calculat, pct_of_sales(profit_calculat, vanzare_finala)],
+    ["TVA colectat inclus în vânzări (informativ)", tva_colectat, pct_of_sales(tva_colectat, vanzare_finala)],
+    ["Intrări care nu sunt vânzare: Returo / alte (informativ)", intrari_non_vanzare, pct_of_sales(intrari_non_vanzare, vanzare_finala)],
+    ["Aport asociat — nu e venit (informativ)", aport_asociat_lei, pct_of_sales(aport_asociat_lei, vanzare_finala)],
+    ["Facturi XML fără TVA (informativ)", xml_total_fara_tva, pct_of_sales(xml_total_fara_tva, vanzare_finala)],
 ]
 
-cui_chip = f"<span class='meta-chip'>CUI: <b>{companie_cui}</b></span>" if companie_cui.strip() else "<span class='meta-chip'>CUI: <i>necompletat</i></span>"
-det_chip = f"<span class='meta-chip'><b>{companie_detalii}</b></span>" if companie_detalii.strip() else ""
+_e_nume = html.escape(companie_nume)
+_e_loc = html.escape(companie_locatie)
+_e_luna = html.escape(luna_curenta)
+_e_curs = html.escape(curs_sursa_val)
+cui_chip = f"<span class='meta-chip'>CUI: <b>{html.escape(companie_cui)}</b></span>" if companie_cui.strip() else "<span class='meta-chip'>CUI: <i>necompletat</i></span>"
+det_chip = f"<span class='meta-chip'><b>{html.escape(companie_detalii)}</b></span>" if companie_detalii.strip() else ""
 
 st.markdown(
     f"""
     <div class="company-banner">
-        <div class="company-title">{companie_nume}</div>
+        <div class="company-title">{_e_nume}</div>
         <div class="company-meta">
             {cui_chip}
-            <span class="meta-chip">Locație: <b>{companie_locatie}</b></span>
+            <span class="meta-chip">Locație: <b>{_e_loc}</b></span>
             <span class="meta-chip">Data curentă: <b>{DATE_INFO["ro_short"]}</b></span>
-            <span class="meta-chip">Perioadă: <b>{luna_curenta}</b></span>
-            <span class="meta-chip">Curs EUR: <b>{curs_valutar:.4f}</b> ({curs_sursa_val})</span>
+            <span class="meta-chip">Perioadă: <b>{_e_luna}</b></span>
+            <span class="meta-chip">Curs EUR: <b>{curs_valutar:.4f}</b> ({_e_curs})</span>
             <span class="meta-chip">Sold casă: <b>{sold_casa_calculat:,.2f} lei</b></span>
             {det_chip}
         </div>
@@ -2159,7 +2321,7 @@ if sec == "Panou Global":
 
     r1 = st.columns(4)
     r1[0].metric("Vânzări ExpressSoft", f"{vanzare_finala:,.2f} lei", delta="100.00% din vânzare")
-    r1[1].metric("Încasat efectiv", f"{total_incasat_efectiv:,.2f} lei", delta=f"{pct_of_sales(total_incasat_efectiv, vanzare_finala):.2f}% din vânzare")
+    r1[1].metric("Încasat din vânzări", f"{total_incasat_efectiv:,.2f} lei", delta=f"{pct_of_sales(total_incasat_efectiv, vanzare_finala):.2f}% din vânzare")
     r1[2].metric("Diferență vs. ExpressSoft", f"{diferenta_incasat_vs_exp:,.2f} lei", delta=f"{pct_of_sales(diferenta_incasat_vs_exp, vanzare_finala):.2f}% din vânzare")
     r1[3].metric("Profit Calculat", f"{profit_calculat:,.2f} lei", delta=f"{pct_of_sales(profit_calculat, vanzare_finala):.2f}% | {profit_calculat / curs_valutar:,.2f} EUR")
 
@@ -2182,6 +2344,18 @@ if sec == "Panou Global":
         columns=["Indicator Global", "Valoare (lei)", "Valoare (EUR)", "% din Vânzare"],
     )
     st.dataframe(panou_global_df, width="stretch", hide_index=True)
+
+    if tva_colectat > 0 and tax_tva == 0:
+        st.warning(
+            f"Vânzarea include TVA colectat de {tva_colectat:,.2f} lei, dar nu ai introdus TVA de plată "
+            "(secțiunea 6 sau plată în extras). Profitul este supraestimat până adaugi TVA-ul de plată."
+        )
+    if intrari_non_vanzare > 0:
+        st.caption(f"Intrări care nu sunt vânzare (Returo, alte încasări, retrageri/aport): {intrari_non_vanzare:,.2f} lei — nu sunt incluse în „Încasat din vânzări”.")
+    if aport_asociat_lei > 0:
+        st.caption(f"Aport asociat: {aport_asociat_lei:,.2f} lei — nu este venit și nu intră în vânzare/profit.")
+    if xml_total_fara_tva > 0:
+        st.caption(f"Facturi XML încărcate (fără TVA): {xml_total_fara_tva:,.2f} lei — informativ; profitul se bazează pe ce apare plătit în registru/extras.")
 
     st.download_button(
         "Descarcă raportul Excel complet",
@@ -2211,12 +2385,29 @@ elif sec == "Vânzări & Încasări":
 
     st.dataframe(df_comp_inc, width="stretch", hide_index=True)
 
+    _tot_pay = float(df_pay_sales["Venit_cu_TVA"].sum()) if not df_pay_sales.empty else 0.0
+    _tot_rev = float(df_rev_sales["Venit_cu_TVA"].sum()) if not df_rev_sales.empty else 0.0
+    _tot_dep = float(df_dept_sales["Valoare_cu_TVA"].sum()) if not df_dept_sales.empty else 0.0
+    _tots = {k: v for k, v in (("Forme de plată", _tot_pay), ("Centre de venit", _tot_rev), ("Departamente", _tot_dep)) if v > 0}
+    if len(_tots) >= 2 and (max(_tots.values()) - min(_tots.values())) > 1.0:
+        st.warning(
+            "Totalurile din rapoartele ExpressSoft nu se potrivesc: "
+            + " | ".join(f"{k}: {v:,.2f} lei" for k, v in _tots.items())
+            + ". Verifică dacă lipsește un raport sau are alt interval."
+        )
+
 elif sec == "Cheltuieli (Reg & Extras)":
     st.subheader("Cheltuieli din Registru de Casă & Extras Bancar")
     if not df_chelt_cat.empty:
         view_c = df_chelt_cat.copy()
         view_c["% din Vânzare"] = view_c["Total (lei)"].map(lambda x: pct_of_sales(x, vanzare_finala))
         st.dataframe(view_c, width="stretch", hide_index=True)
+        st.bar_chart(view_c.set_index("Categorie")["Total (lei)"])
+        if xml_total_fara_tva > 0:
+            _mp_paid = float(view_c.loc[view_c["Categorie"] == "Materii prime / Furnizori", "Total (lei)"].sum())
+            st.caption(
+                f"Facturi XML (fără TVA): {xml_total_fara_tva:,.2f} lei vs. materii prime/furnizori plătiți (cu TVA): {_mp_paid:,.2f} lei."
+            )
     else:
         st.info("Încarcă Registrul de casă și/sau Extrasul bancar pentru a extrage cheltuielile.")
 
@@ -2284,6 +2475,16 @@ elif sec == "Extras Bancar":
     if df_bank.empty:
         st.info("Încarcă extrasul bancar din bara laterală.")
     else:
+        if bank_dupes_removed > 0:
+            st.info(f"Am eliminat {bank_dupes_removed} tranzacții duplicate (extrase suprapuse).")
+        _sum_bank = (
+            df_bank.groupby("Categorie")
+            .agg(Nr_tranzactii=("Detalii", "count"), Incasari=("Credit", "sum"), Plati=("Debit", "sum"))
+            .reset_index()
+        )
+        st.dataframe(_sum_bank, width="stretch", hide_index=True)
+        if (df_bank["Categorie"] == "Transfer intern").mean() > 0.8:
+            st.warning("Peste 80% din rânduri sunt „Transfer intern”. Verifică lista de IBAN-uri proprii.")
         st.dataframe(df_bank, width="stretch", hide_index=True)
 
 elif sec == "Registru Casă":
@@ -2296,6 +2497,7 @@ elif sec == "Registru Casă":
         rc2.metric("Diferențe Monetar", f"{rs['diferente_monetar_reg']:,.2f} lei")
         rc3.metric("Plăți Registru", f"{rs['plati_reg']:,.2f} lei")
         rc4.metric("Sold Casă", f"{sold_casa_calculat:,.2f} lei")
+        st.caption(f"Încasări registru non-vânzare excluse din „monetar”: {rs.get('nonvanzare_reg', 0.0):,.2f} lei.")
         st.dataframe(rs["tabel_clasificat"].drop(columns=["_Cheie_Reg"], errors="ignore"), width="stretch", hide_index=True)
 
 elif sec == "Globalizare Luni":
@@ -2323,5 +2525,8 @@ elif sec == "Globalizare Luni":
 
     if not df_history.empty:
         st.dataframe(df_history, width="stretch", hide_index=True)
+        _cols_h = [c for c in ("Vanzari_ExpressSoft", "Cheltuieli_Reg_Extras", "Profit_Calculat") if c in df_history.columns]
+        if _cols_h and len(df_history) > 1:
+            st.bar_chart(df_history.set_index("Luna")[_cols_h])
     else:
         st.info("Nu există încă luni salvate în istoric.")
